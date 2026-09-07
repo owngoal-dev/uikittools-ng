@@ -32,6 +32,8 @@ CFLAGS  += -Wno-unguarded-availability-new
 
 APP_PATH ?= $(MEMO_PREFIX)/Applications
 
+LDFLAGS += -lroothide
+
 all: sign po
 
 sign: $(ALL)
@@ -43,6 +45,7 @@ ifeq (,$(findstring macosx,$(CC) $(CFLAGS)))
 		else \
 			$(LDID) -Sent.plist $$tool; \
 		fi; \
+		$(LDID) -M -Sroothide.entitlements $$tool; \
 	done
 endif
 

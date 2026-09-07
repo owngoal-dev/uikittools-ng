@@ -6,9 +6,9 @@
 #import <objc/runtime.h>
 #import <stdio.h>
 
-#ifndef APP_PATH
-#define APP_PATH @"/var/jb/Applications"
-#endif
+#include <roothide.h>
+void registerAll(void);
+bool unregisterApp(NSString* arg);
 
 #if NLS
 #	include <libintl.h>
@@ -32,6 +32,9 @@
 @end
 
 @interface LSApplicationProxy : NSObject
+- (BOOL)isContainerized;
+- (NSURL *)dataContainerURL;
+- (NSDictionary*)environmentVariables;
 + (id)applicationProxyForIdentifier:(id)arg1;
 - (id)localizedNameForContext:(id)arg1;
 - (_LSApplicationState *)appState;
@@ -266,8 +269,8 @@ NSString *constructTeamIdentifierForEntitlements(NSDictionary *entitlements) {
 }
 
 NSDictionary *constructEnvironmentVariablesForContainerPath(NSString *containerPath, BOOL isContainerized) {
-	NSString *homeDir = isContainerized ? containerPath : @"/var/mobile";
-	NSString *tmpDir = isContainerized ? [containerPath stringByAppendingPathComponent:@"tmp"] : @"/var/tmp";
+	NSString *homeDir = isContainerized ? containerPath : jbroot(@"/var/mobile");
+	NSString *tmpDir = isContainerized ? [containerPath stringByAppendingPathComponent:@"tmp"] : jbroot(@"/var/tmp");
 	return @{
 		@"CFFIXED_USER_HOME" : homeDir,
 		@"HOME" : homeDir,
@@ -278,6 +281,14 @@ NSDictionary *constructEnvironmentVariablesForContainerPath(NSString *containerP
 
 
 BOOL constructContainerizationForEntitlements(NSDictionary *entitlements, NSString **customContainerOut) {
+	//hack way for "unsandbox but with a data container", so File Provider and Backup service can work for the jailbroken app
+	NSNumber *hackContainer = entitlements[@"uicache.data-container-required"] ?: entitlements[@"uicache.app-data-container-required"];
+	if (hackContainer && [hackContainer isKindOfClass:[NSNumber class]]) {
+		if (hackContainer.boolValue) {
+			return YES;
+		}
+	}
+
 	NSNumber *noContainer = entitlements[@"com.apple.private.security.no-container"];
 	if (noContainer && [noContainer isKindOfClass:[NSNumber class]]) {
 		if (noContainer.boolValue) {
@@ -295,37 +306,39 @@ BOOL constructContainerizationForEntitlements(NSDictionary *entitlements, NSStri
 		*customContainerOut = (NSString *)containerRequired;
 	}
 
+	//roothide specific
+	NSNumber *noSandbox = entitlements[@"com.apple.private.security.no-sandbox"];
+	if (noSandbox && [noSandbox isKindOfClass:[NSNumber class]]) {
+		if (noSandbox.boolValue) {
+			return NO;
+		}
+	}
+
 	return YES;
 }
 
-bool registerPath(NSString *path, BOOL unregister, BOOL forceSystem) {
+bool registerPath(NSString *path, BOOL forceSystem) {
 	if (!path) return false;
 
 	LSApplicationWorkspace *workspace = [LSApplicationWorkspace defaultWorkspace];
-	if (unregister && ![[NSFileManager defaultManager] fileExistsAtPath:path]) {
-		LSApplicationProxy *app = [LSApplicationProxy applicationProxyForIdentifier:path];
-		if (app.bundleURL) {
-			path = [app bundleURL].path;
-		}
-	}
 
 	path = path.stringByResolvingSymlinksInPath.stringByStandardizingPath;
 
 	NSDictionary *appInfoPlist = [NSDictionary dictionaryWithContentsOfFile:[path stringByAppendingPathComponent:@"Info.plist"]];
 	NSString *appBundleID = [appInfoPlist objectForKey:@"CFBundleIdentifier"];
 
-	if (appBundleID && !unregister) {
+	if (appBundleID) {
 		NSString *appExecutablePath = [path stringByAppendingPathComponent:appInfoPlist[@"CFBundleExecutable"]];
 		NSDictionary *entitlements = dumpEntitlementsFromBinaryAtPath(appExecutablePath);
 
 		NSString *appDataContainerID = appBundleID;
 		BOOL appContainerized = constructContainerizationForEntitlements(entitlements, &appDataContainerID);
 
-		MCMContainer *appDataContainer = [NSClassFromString(@"MCMAppDataContainer") containerWithIdentifier:appDataContainerID createIfNecessary:YES existed:nil error:nil];
+		MCMContainer *appDataContainer = !appContainerized ? nil : [NSClassFromString(@"MCMAppDataContainer") containerWithIdentifier:appDataContainerID createIfNecessary:YES existed:nil error:nil];
 		NSString *containerPath = [appDataContainer url].path;
 
 		BOOL isRemovableSystemApp = [[NSFileManager defaultManager] fileExistsAtPath:[@"/System/Library/AppSignatures" stringByAppendingPathComponent:appBundleID]];
-		BOOL registerAsUser = [path hasPrefix:@"/var/containers"] && !isRemovableSystemApp && !forceSystem;
+		BOOL registerAsUser = [rootfs(path) hasPrefix:@"/rootfs/"] && !isRemovableSystemApp && !forceSystem;
 
 		NSMutableDictionary *dictToRegister = [NSMutableDictionary dictionary];
 
@@ -347,6 +360,10 @@ bool registerPath(NSString *path, BOOL unregister, BOOL forceSystem) {
 			dictToRegister[@"Container"] = containerPath;
 			dictToRegister[@"EnvironmentVariables"] = constructEnvironmentVariablesForContainerPath(containerPath, appContainerized);
 		}
+		else {
+			dictToRegister[@"EnvironmentVariables"] = constructEnvironmentVariablesForContainerPath(nil, NO);
+		}
+
 		dictToRegister[@"IsDeletable"] = @(registerAsUser || isRemovableSystemApp);
 		dictToRegister[@"Path"] = path;
 
@@ -369,7 +386,7 @@ bool registerPath(NSString *path, BOOL unregister, BOOL forceSystem) {
 		NSDictionary *systemGroupContainers = constructGroupsContainersForEntitlements(entitlements, YES);
 		NSMutableDictionary *groupContainers = [NSMutableDictionary new];
 		[groupContainers addEntriesFromDictionary:appGroupContainers];
-		[groupContainers addEntriesFromDictionary:systemGroupContainers];
+		//[groupContainers addEntriesFromDictionary:systemGroupContainers];
 		if (groupContainers.count) {
 			if (appGroupContainers.count) {
 				dictToRegister[@"HasAppGroupContainers"] = @YES;
@@ -397,6 +414,9 @@ bool registerPath(NSString *path, BOOL unregister, BOOL forceSystem) {
 			NSDictionary *pluginEntitlements = dumpEntitlementsFromBinaryAtPath(pluginExecutablePath);
 			NSString *pluginDataContainerID = pluginBundleID;
 			BOOL pluginContainerized = constructContainerizationForEntitlements(pluginEntitlements, &pluginDataContainerID);
+
+			/* pkd requires that App PlugIns be containerized */
+			pluginContainerized = YES;
 
 			MCMContainer *pluginContainer = [NSClassFromString(@"MCMPluginKitPluginDataContainer") containerWithIdentifier:pluginDataContainerID createIfNecessary:YES existed:nil error:nil];
 			NSString *pluginContainerPath = [pluginContainer url].path;
@@ -435,7 +455,7 @@ bool registerPath(NSString *path, BOOL unregister, BOOL forceSystem) {
 			NSDictionary *pluginSystemGroupContainers = constructGroupsContainersForEntitlements(pluginEntitlements, YES);
 			NSMutableDictionary *pluginGroupContainers = [NSMutableDictionary new];
 			[pluginGroupContainers addEntriesFromDictionary:pluginAppGroupContainers];
-			[pluginGroupContainers addEntriesFromDictionary:pluginSystemGroupContainers];
+			//[pluginGroupContainers addEntriesFromDictionary:pluginSystemGroupContainers];
 			if (pluginGroupContainers.count) {
 				if (pluginAppGroupContainers.count) {
 					pluginDict[@"HasAppGroupContainers"] = @YES;
@@ -458,12 +478,6 @@ bool registerPath(NSString *path, BOOL unregister, BOOL forceSystem) {
 			fprintf(stderr, _("Error: Unable to register %s\n"), path.fileSystemRepresentation);
 			return false;
 		}
-	} else {
-		NSURL *url = [NSURL fileURLWithPath:path];
-		if (![workspace unregisterApplication:url]) {
-			fprintf(stderr, _("Error: Unable to unregister %s\n"), path.fileSystemRepresentation);
-			return false;
-		}
 	}
 	return true;
 }
@@ -483,10 +497,15 @@ void infoForBundleID(NSString *bundleID) {
 		printf(_("Executable Name: %s\n"), [[app bundleExecutable] UTF8String]);
 		printf(_("Path: %s\n"), [[app bundleURL] fileSystemRepresentation]);
 		printf(_("Container Path: %s\n"), [[app containerURL] fileSystemRepresentation]);
+		printf(_("Data Container Path: %s\n"), [[app dataContainerURL] fileSystemRepresentation]);
 		printf(_("Vendor Name: %s\n"), [[app vendorName] UTF8String]);
 		printf(_("Team ID: %s\n"), [[app teamID] UTF8String]);
 		printf(_("Type: %s\n"), [[app applicationType] UTF8String]);
 		printf(_("Removable: %s\n"), [app isDeletable] ? _("true") : _("false"));
+		printf(_("Containerized: %s\n"), [app isContainerized] ? _("true") : _("false"));
+
+		for(NSString* name in [app environmentVariables])
+			printf(_("EnvironmentVariables: %s = %s\n"), [name UTF8String], [[[app environmentVariables] objectForKey:name] UTF8String]);
 
 		[app.groupContainerURLs enumerateKeysAndObjectsUsingBlock:^(NSString *groupID, NSURL *groupURL, BOOL *stop) {
 			printf(_("Group Container: %s -> %s\n"), groupID.UTF8String, groupURL.fileSystemRepresentation);
@@ -513,60 +532,6 @@ void infoForBundleID(NSString *bundleID) {
 		}
 	} else {
 		printf(_("%s is an invalid bundle id\n"), [[app bundleIdentifier] UTF8String]);
-	}
-}
-
-void registerAll(void) {
-	if (force) {
-		[[LSApplicationWorkspace defaultWorkspace] _LSPrivateRebuildApplicationDatabasesForSystemApps:YES internal:YES user:NO];
-		return;
-	}
-
-	NSURL *appsURL = [NSURL fileURLWithPath:@"/Applications" isDirectory:YES];
-	NSURL *secondaryAppsURL = [NSURL fileURLWithPath:APP_PATH isDirectory:YES];
-	NSString *secondaryApps = [[secondaryAppsURL URLByResolvingSymlinksInPath] path];
-	NSMutableSet<NSURL *> *installedAppURLs = [[NSMutableSet alloc] init];
-
-	void (^installedAppEnumerator)(NSURL *appURL) = ^(NSURL *appURL) {
-		NSURL *infoPlistURL = [appURL URLByAppendingPathComponent:@"Info.plist"];
-		NSDictionary *infoPlist = [NSDictionary dictionaryWithContentsOfURL:infoPlistURL error:nil];
-		if (infoPlist) {
-			if (infoPlist[@"CFBundleExecutable"]) {
-				[installedAppURLs addObject:appURL.URLByStandardizingPath];
-			}
-		}
-	};
-
-	for (NSURL *appURL in [[NSFileManager defaultManager] contentsOfDirectoryAtURL:appsURL includingPropertiesForKeys:nil options:0 error:nil]) {
-		installedAppEnumerator(appURL);
-	}
-
-	for (NSURL *appURL in [[NSFileManager defaultManager] contentsOfDirectoryAtURL:secondaryAppsURL includingPropertiesForKeys:nil options:0 error:nil]) {
-		installedAppEnumerator(appURL);
-	}
-
-	NSMutableSet<NSURL *> *registeredAppURLs = [[NSMutableSet alloc] init];
-
-	LSApplicationWorkspace *workspace = [LSApplicationWorkspace defaultWorkspace];
-	for (LSApplicationProxy *app in [workspace allApplications]) {
-		NSString *appPath = [app bundleURL].path;
-		if ([appPath hasPrefix:@"/Applications"] || [appPath hasPrefix:APP_PATH] || [appPath hasPrefix:secondaryApps]) {
-			[registeredAppURLs addObject:[app bundleURL].URLByStandardizingPath];
-		}
-	}
-
-	for (NSURL *appURL in installedAppURLs) {
-		if (![registeredAppURLs containsObject:appURL]) {
-			if (verbose) printf(_("registering %s\n"), appURL.path.UTF8String);
-			registerPath(appURL.path, NO, NO);
-		}
-	}
-
-	for (NSURL *appURL in registeredAppURLs) {
-		if (![installedAppURLs containsObject:appURL]) {
-			if (verbose) printf(_("unregistering %s\n"), appURL.path.UTF8String);
-			registerPath(appURL.path, YES, NO);
-		}
 	}
 }
 
@@ -657,11 +622,11 @@ int main(int argc, char *argv[]) {
 		}
 
 		for (NSString *path in registerSet) {
-			registerPath(path, 0, forceSystem);
+			registerPath(jbroot(path), forceSystem);
 		}
 
-		for (NSString *path in unregisterSet) {
-			registerPath(path, 1, forceSystem);
+		for (NSString *arg in unregisterSet) {
+			unregisterApp(arg);
 		}
 
 		if (all) {
@@ -684,5 +649,95 @@ int main(int argc, char *argv[]) {
 		}
 
 		return 0;
+	}
+}
+
+/****** roothide specific ******/
+
+bool unregisterApp(NSString* arg)
+{
+	NSString* path = nil;
+
+	if([arg containsString:@"/"]) {
+		path = jbroot(arg);
+	} else {
+		LSApplicationProxy *app = [LSApplicationProxy applicationProxyForIdentifier:arg];
+		if(app) path = app.bundleURL.path;
+	}
+
+	if(!path) {
+		fprintf(stderr, _("Error: Unable to find bundle for %s\n"), arg.UTF8String);
+		return false;
+	}
+
+	LSApplicationWorkspace *workspace = [LSApplicationWorkspace defaultWorkspace];
+
+	NSURL* url = [NSURL fileURLWithPath:path];
+
+	if (![workspace unregisterApplication:url]) {
+		fprintf(stderr, _("Error: Unable to unregister"));
+		return false;
+	}
+	return true;
+}
+
+void registerAll(void)
+{
+	if (force) {
+		[[LSApplicationWorkspace defaultWorkspace] _LSPrivateRebuildApplicationDatabasesForSystemApps:YES internal:YES user:NO];
+		//rebuild will unregister all jailbroken apps, so we need to re-register them //return;
+	}
+
+	//installed jailbroken apps in disk
+	NSMutableDictionary* installedApps = [[NSMutableDictionary alloc] init];
+
+	NSURL *appsURL = [NSURL fileURLWithPath:jbroot(APP_PATH) isDirectory:YES];
+	for (NSURL *appURL in [[NSFileManager defaultManager] contentsOfDirectoryAtURL:appsURL includingPropertiesForKeys:nil options:0 error:nil]) {
+		NSURL *infoPlistURL = [appURL URLByAppendingPathComponent:@"Info.plist"];
+		NSDictionary *infoPlist = [NSDictionary dictionaryWithContentsOfURL:infoPlistURL error:nil];
+		if (infoPlist) {
+			NSString* bundleID = infoPlist[@"CFBundleIdentifier"];
+			if (bundleID) {
+				// if([installedApps objectForKey:bundleID]) {
+				// 	// duplicate app?
+				// }
+				installedApps[bundleID] = appURL;
+			}
+		}
+	}
+
+	//registered jailbroken apps in LSD
+	NSMutableDictionary* registeredApps = [[NSMutableDictionary alloc] init];
+
+	LSApplicationWorkspace *workspace = [LSApplicationWorkspace defaultWorkspace];
+	for (LSApplicationProxy *app in [workspace allApplications]) {
+		NSString *appPath = app.bundleURL.path;
+		if ( ![rootfs(appPath) hasPrefix:@"/rootfs/"] ) {
+			registeredApps[app.bundleIdentifier] = app.bundleURL;
+		}
+	}
+
+	for (NSString* bundleID in installedApps)
+	{
+		//re-randomized jbroot everytime we jailbreak,
+		//and don't re-register registered apps (may cause sileo get killed while installing apps) there is "uicache -a" in uikittools trigger
+		if (![registeredApps objectForKey:bundleID]
+			|| ![installedApps[bundleID] isEqual:registeredApps[bundleID]]
+		) {
+			NSString* bundlePath = [installedApps[bundleID] path];
+			if (verbose) printf(_("registering %s : %s\n"), bundleID.UTF8String, bundlePath.UTF8String);
+			registerPath(bundlePath, NO);
+		}
+	}
+
+	for (NSString *bundleID in registeredApps)
+	{
+		if (![installedApps objectForKey:bundleID])
+		{
+			NSString* bundlePath = [registeredApps[bundleID] path];
+			if (verbose) printf(_("unregistering %s : %s\n"), bundleID.UTF8String, bundlePath.UTF8String);
+			//using bundleID to unregister
+			unregisterApp(bundleID);
+		}
 	}
 }
