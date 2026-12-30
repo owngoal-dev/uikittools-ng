@@ -30,9 +30,20 @@ endif
 
 CFLAGS  += -Wno-unguarded-availability-new
 
-APP_PATH ?= $(MEMO_PREFIX)/Applications
+ifeq ($(THEOS_PACKAGE_SCHEME),rootless)
+ROOTLESS := 1
+endif
+ifeq ($(BOOTSTRAP),rootless)
+ROOTLESS := 1
+endif
 
-LDFLAGS += -lroothide
+ifeq ($(ROOTLESS),1)
+APP_PATH ?= $(if $(MEMO_PREFIX),$(MEMO_PREFIX),/var/jb)/Applications
+else
+APP_PATH ?= $(MEMO_PREFIX)/Applications
+override CFLAGS  += -DUIKITTOOLS_ROOTHIDE=1
+override LDFLAGS += -lroothide
+endif
 
 all: sign po
 
@@ -45,8 +56,12 @@ ifeq (,$(findstring macosx,$(CC) $(CFLAGS)))
 		else \
 			$(LDID) -Sent.plist $$tool; \
 		fi; \
+	done
+ifneq ($(ROOTLESS),1)
+	for tool in $(ALL); do \
 		$(LDID) -M -Sroothide.entitlements $$tool; \
 	done
+endif
 endif
 
 ldrestart: ldrestart.c ent.plist

@@ -6,7 +6,18 @@
 #import <objc/runtime.h>
 #import <stdio.h>
 
+#ifdef UIKITTOOLS_ROOTHIDE
 #include <roothide.h>
+#endif
+
+#ifndef APP_PATH
+#ifdef UIKITTOOLS_ROOTHIDE
+#define APP_PATH @"/Applications"
+#else
+#define APP_PATH @"/var/jb/Applications"
+#endif
+#endif
+
 void registerAll(void);
 bool unregisterApp(NSString* arg);
 
@@ -269,8 +280,13 @@ NSString *constructTeamIdentifierForEntitlements(NSDictionary *entitlements) {
 }
 
 NSDictionary *constructEnvironmentVariablesForContainerPath(NSString *containerPath, BOOL isContainerized) {
+#ifdef UIKITTOOLS_ROOTHIDE
 	NSString *homeDir = isContainerized ? containerPath : jbroot(@"/var/mobile");
 	NSString *tmpDir = isContainerized ? [containerPath stringByAppendingPathComponent:@"tmp"] : jbroot(@"/var/tmp");
+#else
+	NSString *homeDir = isContainerized ? containerPath : @"/var/mobile";
+	NSString *tmpDir = isContainerized ? [containerPath stringByAppendingPathComponent:@"tmp"] : @"/var/tmp";
+#endif
 	return @{
 		@"CFFIXED_USER_HOME" : homeDir,
 		@"HOME" : homeDir,
@@ -306,6 +322,7 @@ BOOL constructContainerizationForEntitlements(NSDictionary *entitlements, NSStri
 		*customContainerOut = (NSString *)containerRequired;
 	}
 
+#ifdef UIKITTOOLS_ROOTHIDE
 	//roothide specific
 	NSNumber *noSandbox = entitlements[@"com.apple.private.security.no-sandbox"];
 	if (noSandbox && [noSandbox isKindOfClass:[NSNumber class]]) {
@@ -313,6 +330,7 @@ BOOL constructContainerizationForEntitlements(NSDictionary *entitlements, NSStri
 			return NO;
 		}
 	}
+#endif
 
 	return YES;
 }
@@ -338,7 +356,11 @@ bool registerPath(NSString *path, BOOL forceSystem) {
 		NSString *containerPath = [appDataContainer url].path;
 
 		BOOL isRemovableSystemApp = [[NSFileManager defaultManager] fileExistsAtPath:[@"/System/Library/AppSignatures" stringByAppendingPathComponent:appBundleID]];
+#ifdef UIKITTOOLS_ROOTHIDE
 		BOOL registerAsUser = [rootfs(path) hasPrefix:@"/rootfs/"] && !isRemovableSystemApp && !forceSystem;
+#else
+		BOOL registerAsUser = ([path hasPrefix:@"/var/containers"] || [path hasPrefix:@"/private/var/containers"]) && !isRemovableSystemApp && !forceSystem;
+#endif
 
 		NSMutableDictionary *dictToRegister = [NSMutableDictionary dictionary];
 
@@ -622,7 +644,11 @@ int main(int argc, char *argv[]) {
 		}
 
 		for (NSString *path in registerSet) {
+#ifdef UIKITTOOLS_ROOTHIDE
 			registerPath(jbroot(path), forceSystem);
+#else
+			registerPath(path, forceSystem);
+#endif
 		}
 
 		for (NSString *arg in unregisterSet) {
@@ -652,14 +678,16 @@ int main(int argc, char *argv[]) {
 	}
 }
 
-/****** roothide specific ******/
-
 bool unregisterApp(NSString* arg)
 {
 	NSString* path = nil;
 
 	if([arg containsString:@"/"]) {
+#ifdef UIKITTOOLS_ROOTHIDE
 		path = jbroot(arg);
+#else
+		path = arg.stringByResolvingSymlinksInPath.stringByStandardizingPath;
+#endif
 	} else {
 		LSApplicationProxy *app = [LSApplicationProxy applicationProxyForIdentifier:arg];
 		if(app) path = app.bundleURL.path;
@@ -675,12 +703,13 @@ bool unregisterApp(NSString* arg)
 	NSURL* url = [NSURL fileURLWithPath:path];
 
 	if (![workspace unregisterApplication:url]) {
-		fprintf(stderr, _("Error: Unable to unregister"));
+		fprintf(stderr, _("Error: Unable to unregister %s\n"), path.fileSystemRepresentation);
 		return false;
 	}
 	return true;
 }
 
+#ifdef UIKITTOOLS_ROOTHIDE
 void registerAll(void)
 {
 	if (force) {
@@ -741,3 +770,79 @@ void registerAll(void)
 		}
 	}
 }
+#else
+void registerAll(void)
+{
+	if (force) {
+		[[LSApplicationWorkspace defaultWorkspace] _LSPrivateRebuildApplicationDatabasesForSystemApps:YES internal:YES user:NO];
+	}
+
+	NSString *primaryApps = @"/Applications";
+	NSString *secondaryAppsRaw = [APP_PATH stringByStandardizingPath];
+	NSString *secondaryApps = secondaryAppsRaw.stringByResolvingSymlinksInPath.stringByStandardizingPath;
+	BOOL hasSecondaryApps = ([secondaryAppsRaw length] > 1 &&
+		[secondaryApps length] > 1 &&
+		![secondaryApps isEqualToString:primaryApps]);
+	NSURL *appsURL = [NSURL fileURLWithPath:primaryApps isDirectory:YES];
+	NSURL *secondaryAppsURL = hasSecondaryApps ? [NSURL fileURLWithPath:secondaryAppsRaw isDirectory:YES] : nil;
+
+	NSMutableSet<NSString *> *installedAppPaths = [[NSMutableSet alloc] init];
+
+	void (^installedAppEnumerator)(NSURL *appURL) = ^(NSURL *appURL) {
+		NSURL *infoPlistURL = [appURL URLByAppendingPathComponent:@"Info.plist"];
+		NSDictionary *infoPlist = [NSDictionary dictionaryWithContentsOfURL:infoPlistURL error:nil];
+		if (infoPlist && infoPlist[@"CFBundleIdentifier"] && infoPlist[@"CFBundleExecutable"]) {
+			NSString *canonicalPath = appURL.path.stringByResolvingSymlinksInPath.stringByStandardizingPath;
+			if (canonicalPath) {
+				[installedAppPaths addObject:canonicalPath];
+			}
+		}
+	};
+
+	for (NSURL *appURL in [[NSFileManager defaultManager] contentsOfDirectoryAtURL:appsURL includingPropertiesForKeys:nil options:0 error:nil]) {
+		installedAppEnumerator(appURL);
+	}
+
+	if (hasSecondaryApps && secondaryAppsURL) {
+		for (NSURL *appURL in [[NSFileManager defaultManager] contentsOfDirectoryAtURL:secondaryAppsURL includingPropertiesForKeys:nil options:0 error:nil]) {
+			installedAppEnumerator(appURL);
+		}
+	}
+
+	NSString *primaryPrefix = [primaryApps stringByAppendingString:@"/"];
+	NSString *secondaryRawPrefix = hasSecondaryApps ? [secondaryAppsRaw stringByAppendingString:@"/"] : nil;
+	NSString *secondaryPrefix = hasSecondaryApps ? [secondaryApps stringByAppendingString:@"/"] : nil;
+
+	NSMutableSet<NSString *> *registeredAppPaths = [[NSMutableSet alloc] init];
+
+	LSApplicationWorkspace *workspace = [LSApplicationWorkspace defaultWorkspace];
+	for (LSApplicationProxy *app in [workspace allApplications]) {
+		NSString *rawPath = app.bundleURL.path;
+		if (!rawPath) continue;
+		NSString *canonicalPath = rawPath.stringByResolvingSymlinksInPath.stringByStandardizingPath;
+		BOOL matchesPrimary = [canonicalPath hasPrefix:primaryPrefix] || [rawPath hasPrefix:primaryPrefix];
+		BOOL matchesSecondary = hasSecondaryApps && (
+			[canonicalPath hasPrefix:secondaryRawPrefix] ||
+			[canonicalPath hasPrefix:secondaryPrefix] ||
+			[rawPath hasPrefix:secondaryRawPrefix] ||
+			[rawPath hasPrefix:secondaryPrefix]);
+		if (matchesPrimary || matchesSecondary) {
+			[registeredAppPaths addObject:canonicalPath];
+		}
+	}
+
+	for (NSString *appPath in installedAppPaths) {
+		if (![registeredAppPaths containsObject:appPath]) {
+			if (verbose) printf(_("registering %s\n"), appPath.UTF8String);
+			registerPath(appPath, NO);
+		}
+	}
+
+	for (NSString *appPath in registeredAppPaths) {
+		if (![installedAppPaths containsObject:appPath]) {
+			if (verbose) printf(_("unregistering %s\n"), appPath.UTF8String);
+			unregisterApp(appPath);
+		}
+	}
+}
+#endif
